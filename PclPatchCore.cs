@@ -74,8 +74,32 @@ public static class PclPatchCore {
   FieldDef[] fs=t.Fields.Where(delegate(FieldDef f){return f.Name==name;}).ToArray();
   Need(fs.Length==1,"字段不唯一或缺失："+name);return fs[0];
  }
+ // Newer builds retain the original feature behind a local condition.
+ // Change only that call site; never change the shared developer-key getter.
+ static bool RestoreFeatureGate(MethodDef f,bool branchOnTrue,string evidence,List<string> notes,List<MethodDef> changed,string note) {
+  IList<Instruction> xs=f.Body.Instructions;
+  int[] gates=Enumerable.Range(0,xs.Count).Where(delegate(int k){return xs[k].OpCode==OpCodes.Call && Name(xs[k])=="get_HasDeveloperKey";}).ToArray();
+  if(gates.Length==0)return false;
+  Need(gates.Length==1,"功能条件不唯一："+f.FullName);int p=gates[0];
+  IMethod getter=(IMethod)xs[p].Operand;
+  Need(getter.MethodSig!=null && !getter.MethodSig.HasThis && getter.MethodSig.Params.Count==0 && getter.MethodSig.RetType.ElementType==ElementType.Boolean,"功能条件签名变化");
+  Need(p+1<xs.Count && (branchOnTrue?(xs[p+1].OpCode==OpCodes.Brtrue || xs[p+1].OpCode==OpCodes.Brtrue_S):(xs[p+1].OpCode==OpCodes.Brfalse || xs[p+1].OpCode==OpCodes.Brfalse_S)),"功能条件分支变化："+f.FullName);
+  Instruction target=xs[p+1].Operand as Instruction;Need(target!=null && xs.IndexOf(target)>p+1,"功能条件不是已知的前向分支");
+  Need(xs.Any(delegate(Instruction x){IMemberRef member=x.Operand as IMemberRef;return member!=null && member.Name==evidence;}),"缺少保留的功能调用："+evidence);
+  // Keep the branch and its target intact, so original callbacks and finally blocks survive.
+  xs[p].OpCode=OpCodes.Ldc_I4_1;xs[p].Operand=null;
+  changed.Add(f);notes.Add(note);return true;
+ }
+ static void FixModifyGate(ModuleDef m,List<string> notes,List<MethodDef> changed) {
+  TypeDef[] types=m.GetTypes().Where(delegate(TypeDef t){return t.Name=="PageDownloadModify";}).ToArray();
+  if(types.Length==0)return;Need(types.Length==1,"修改页面类型不唯一");
+  MethodDef[] methods=types[0].Methods.Where(delegate(MethodDef f){return f.Name=="LoadInstanceFinished" && f.HasBody;}).ToArray();
+  if(methods.Length==0)return;Need(methods.Length==1,"修改页面加载方法不唯一");
+  RestoreFeatureGate(methods[0],false,"get_CardMinecraft",notes,changed,"恢复修改游戏页面的原版游戏卡片");
+ }
  static void FixDownload(ModuleDef m,List<string> notes,List<MethodDef> changed) {
   TypeDef t=Type(m,"PageDownloadInstall");MethodDef f=Method(t,"LoaderInit",0);
+  if(RestoreFeatureGate(f,true,"DlClientListLoader",notes,changed,"恢复新版原版下载加载器及原生回调"))return;
   IList<Instruction> xs=f.Body.Instructions;
   int[] starts=Enumerable.Range(0,xs.Count).Where(delegate(int i){return xs[i].OpCode==OpCodes.Ldstr && (string)xs[i].Operand=="关闭下载";}).ToArray();
   if(starts.Length==0)return;Need(starts.Length==1,"下载替代加载器不唯一");int start=starts[0],end=-1;
@@ -89,7 +113,9 @@ public static class PclPatchCore {
   Replace(f,start,end,new Instruction[]{I(OpCodes.Ldsfld,loader)});changed.Add(f);notes.Add("恢复原版下载列表入口");
  }
  static void FixDispatcher(ModuleDef m,List<string> notes,List<MethodDef> changed) {
-  TypeDef t=Type(m,"ModModpack");MethodDef f=Method(t,"ModpackInstall",3);int pos=FindRestriction(f);if(pos<0)return;
+  TypeDef t=Type(m,"ModModpack");MethodDef f=Method(t,"ModpackInstall",3);
+  if(RestoreFeatureGate(f,true,"InstallPackCurseForge",notes,changed,"恢复新版整合包安装分发（保留原生安装器与清理）"))return;
+  int pos=FindRestriction(f);if(pos<0)return;
   IList<Instruction> xs=f.Body.Instructions;
   Need(pos+2<xs.Count && xs[pos+1].OpCode==OpCodes.Newobj && xs[pos+2].OpCode==OpCodes.Throw,"整合包限制块结构变化");
   bool existing=xs.Any(delegate(Instruction x){return x.OpCode==OpCodes.Call && Name(x)=="InstallPackCurseForge";});
@@ -122,7 +148,9 @@ public static class PclPatchCore {
   changed.Add(f);notes.Add("恢复整合包格式分发和 finally 清理");
  }
  static void FixManual(ModuleDef m,List<string> notes,List<MethodDef> changed) {
-  TypeDef pack=Type(m,"ModModpack");MethodDef f=Method(pack,"ModpackInstall",0);if(FindRestriction(f)<0)return;
+  TypeDef pack=Type(m,"ModModpack");MethodDef f=Method(pack,"ModpackInstall",0);
+  if(RestoreFeatureGate(f,true,"SelectFile",notes,changed,"恢复新版手动选择整合包入口"))return;
+  if(FindRestriction(f)<0)return;
   IMethod[] ctors=f.Body.Instructions.Where(delegate(Instruction x){return x.OpCode==OpCodes.Newobj;}).Select(delegate(Instruction x){return (IMethod)x.Operand;}).Where(delegate(IMethod c){return c is MethodDef;}).ToArray();
   Need(ctors.Length==1,"手动导入闭包构造方法不唯一");MethodDef ctor=(MethodDef)ctors[0];TypeDef closure=ctor.DeclaringType;
   FieldDef[] files=closure.Fields.Where(delegate(FieldDef x){return x.Name.String.EndsWith("Local_File");}).ToArray();
@@ -155,7 +183,9 @@ public static class PclPatchCore {
  }
  static void FixOnline(ModuleDef m,List<string> notes,List<MethodDef> changed) {
   TypeDef type=Type(m,"PageDownloadResourceDetail");MethodDef f=Method(type,"InitializeStackResourceVersions",1),install=Method(type,"Install_Click",2),save=Method(type,"Save_Click",2);
-  IList<Instruction> xs=f.Body.Instructions;if(xs.Any(delegate(Instruction x){return x.OpCode==OpCodes.Ldftn && x.Operand==install;}))return;
+  IList<Instruction> xs=f.Body.Instructions;
+  if(RestoreFeatureGate(f,false,"ToListItem",notes,changed,"恢复新版在线整合包安装与独立另存为按钮"))return;
+  if(xs.Any(delegate(Instruction x){return x.OpCode==OpCodes.Ldftn && x.Operand==install;}))return;
   int[] hits=Enumerable.Range(0,xs.Count).Where(delegate(int i){return xs[i].OpCode==OpCodes.Ldftn && xs[i].Operand==save;}).ToArray();Need(hits.Length==1,"另存为回调不唯一");int j=hits[0];
   Need(j>=1 && j+4<xs.Count && xs[j-1].OpCode==OpCodes.Ldarg_0 && xs[j+1].OpCode==OpCodes.Newobj && xs[j+2].OpCode==OpCodes.Ldnull && Name(xs[j+4])=="ToListItem","版本行调用结构变化");
   IMethod call=(IMethod)xs[j+4].Operand;Need(call.MethodSig.Params.Count==3,"版本行参数个数不匹配");
@@ -207,7 +237,7 @@ public static class PclPatchCore {
   for(int k=title+1;k<xs.Count;k++)if(xs[k].OpCode==OpCodes.Stloc) {store=k;break;}
   Need(store>=0,"版本选择导入列表项缺少局部变量");Local item=(Local)xs[store].Operand;
   // If the item is already inserted into Children, leave that version untouched.
-  for(int k=0;k<xs.Count-1;k++)if(xs[k].OpCode==OpCodes.Ldloc && xs[k].Operand==item && Name(xs[k+1])=="Add")return;
+  for(int k=0;k<xs.Count-1;k++)if(xs[k].OpCode==OpCodes.Ldloc && xs[k].Operand==item && Name(xs[k+1])=="Add") {f.Body.OptimizeMacros();return;}
   int template=-1;
   for(int k=0;k<title-5;k++) {
    if(xs[k].OpCode==OpCodes.Ldsfld && Name(xs[k+1])=="get_PanList" && Name(xs[k+2])=="get_Children" && xs[k+3].OpCode==OpCodes.Ldloc && Name(xs[k+4])=="Add" && xs[k+5].OpCode==OpCodes.Pop)template=k;
@@ -240,7 +270,7 @@ public static class PclPatchCore {
   using(ModuleDefMD m=ModuleDefMD.Load(input, (ModuleCreationOptions)null)) {
    Need(m.IsILOnly,"暂不支持混合模式程序");Need(!m.IsStrongNameSigned,"暂不支持强名称签名程序");Need(m.Assembly!=null,"不是有效程序集");
    List<string> notes=new List<string>();List<MethodDef> changed=new List<MethodDef>();
-   FixVersionSelectImport(m,notes,changed);FixHiddenUI(m,notes,changed);FixDownload(m,notes,changed);FixDispatcher(m,notes,changed);FixManual(m,notes,changed);FixOnline(m,notes,changed);
+   FixVersionSelectImport(m,notes,changed);FixHiddenUI(m,notes,changed);FixDownload(m,notes,changed);FixDispatcher(m,notes,changed);FixManual(m,notes,changed);FixOnline(m,notes,changed);FixModifyGate(m,notes,changed);
    Need(changed.Count>0,"没有找到待修复入口；此版本可能不需要补丁或结构尚未适配");
    foreach(MethodDef method in changed) {
     method.Body.SimplifyBranches();method.Body.OptimizeBranches();method.Body.KeepOldMaxStack=false;

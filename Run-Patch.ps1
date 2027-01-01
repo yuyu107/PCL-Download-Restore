@@ -20,7 +20,7 @@ function Atomic-Write([string]$File,[byte[]]$Data) {
 }
 try {
     $base = Split-Path -Parent $MyInvocation.MyCommand.Path
-    Write-Host 'PCL 离线通用补丁 r13（内嵌核心版）'
+    Write-Host 'PCL 离线通用补丁 r14（内嵌核心版）'
     Write-Host ('当前脚本：' + $MyInvocation.MyCommand.Path)
     if ([string]::IsNullOrEmpty($Target)) { $Target = Join-Path $base 'Plain Craft Launcher 2.exe' }
     $Target = (Resolve-Path -LiteralPath $Target).ProviderPath
@@ -31,7 +31,7 @@ try {
     [byte[]]$source = $current
     if ([IO.File]::Exists($record)) {
         $lines = [IO.File]::ReadAllLines($record)
-        if (($lines.Length -ne 3) -or (($lines[0] -ne 'pcl-offline-1') -and ($lines[0] -ne 'pcl-offline-2') -and ($lines[0] -ne 'pcl-offline-3') -and ($lines[0] -ne 'pcl-offline-4'))) { throw '备份记录格式不匹配。' }
+        if (($lines.Length -ne 3) -or (($lines[0] -ne 'pcl-offline-1') -and ($lines[0] -ne 'pcl-offline-2') -and ($lines[0] -ne 'pcl-offline-3') -and ($lines[0] -ne 'pcl-offline-4') -and ($lines[0] -ne 'pcl-offline-5'))) { throw '备份记录格式不匹配。' }
         if (($currentHash -ne $lines[1]) -and ($currentHash -ne $lines[2])) { throw '程序已更新或被其他工具修改。请将新原版放到新文件夹后再运行。' }
         if (![IO.File]::Exists($backup)) { throw '找不到原版备份。' }
         $source = [IO.File]::ReadAllBytes($backup)
@@ -41,7 +41,7 @@ try {
             Write-Host '已恢复原版。'
             exit 0
         }
-        if (($Mode -eq 'Apply') -and ($currentHash -eq $lines[2]) -and ($lines[0] -eq 'pcl-offline-4')) { Write-Host '已应用此离线补丁，无需重复修改。'; exit 0 }
+        if (($Mode -eq 'Apply') -and ($currentHash -eq $lines[2]) -and ($lines[0] -eq 'pcl-offline-5')) { Write-Host '已应用此离线补丁，无需重复修改。'; exit 0 }
     } else {
         if ($Mode -eq 'Restore') { throw '未找到本版的恢复记录。若此前使用 v6，请用 v6 的恢复脚本。' }
         $legacy = @('2227b249e7aeafbd73643961a33ae68050e5ac1e0830d526c346eadd2a7fab80','c78d07219cbe14524dd810136894177473f4d2d442ef77df14465f518d94a35d','ca2e7a63c18f29468c81f4864bf51debcb31bca005ac61e7820a4644ee662cc9','3fb4d356a9dec695ae219e4bd99157e249d5e222ed1c94acf4e67a17bd9c4c97','541c9f95adecc9d3be1c56af4c7b1997c39d1fc41333202a78216fb97e2368af')
@@ -360,11 +360,36 @@ public static class PclPatchCore {
   changed.Add(f);notes.Add("恢复版本选择页“添加或导入”区域的导入整合包按钮");
  }
 
+ static bool FixUnifiedDownloadGate(ModuleDef m,List<string> notes,List<MethodDef> changed) {
+  MethodDef[] gates=Type(m,"ModDownload").Methods.Where(delegate(MethodDef f){return f.Name=="get_CanDownloadMc";}).ToArray();
+  if(gates.Length==0)return false;Need(gates.Length==1,"统一下载条件不唯一");MethodDef gate=gates[0];
+  Need(gate.IsStatic && gate.HasBody && gate.MethodSig.Params.Count==0 && gate.MethodSig.RetType.ElementType==ElementType.Boolean,"统一下载条件签名变化");
+  IList<Instruction> xs=gate.Body.Instructions;
+  Need(xs.Count==8 && xs[0].OpCode==OpCodes.Call && Name(xs[0])=="get_HasDeveloperKey" && (xs[1].OpCode==OpCodes.Brtrue || xs[1].OpCode==OpCodes.Brtrue_S) && xs[1].Operand==xs[6] && xs[2].OpCode==OpCodes.Ldstr && (string)xs[2].Operand=="HintBuy" && xs[3].OpCode==OpCodes.Ldnull && xs[4].OpCode==OpCodes.Call && xs[5].OpCode==OpCodes.Ret && xs[6].IsLdcI4() && xs[6].GetLdcI4Value()==1 && xs[7].OpCode==OpCodes.Ret && gate.Body.ExceptionHandlers.Count==0,"统一下载条件结构变化，已停止");
+  // Validate the retained feature paths before touching the common download-only gate.
+  string[] typeNames={"ModModpack","ModModpack","PageDownloadInstall","PageDownloadModify","PageDownloadResourceDetail","PageDownloadLeft","PageResource"};
+  string[] methodNames={"ModpackInstall","ModpackInstall","LoaderInit","LoadInstanceFinished","InitializeStackResourceVersions","PageGet","RefreshAction"};
+  int[] counts={0,3,0,1,1,1,1};
+  string[] evidence={"SelectFile","InstallPackCurseForge","DlClientListLoader","get_CardMinecraft","ToListItem","FrmDownloadInstall","安装"};
+  for(int k=0;k<typeNames.Length;k++) {
+   MethodDef f=Method(Type(m,typeNames[k]),methodNames[k],counts[k]);
+   Need(f.Body.Instructions.Count(delegate(Instruction x){return x.OpCode==OpCodes.Call && x.Operand==gate;})==1,"统一下载条件调用缺失或重复："+f.FullName);
+   string marker=evidence[k];
+   Need(f.Body.Instructions.Any(delegate(Instruction x){IMemberRef member=x.Operand as IMemberRef;return (member!=null && member.Name==marker) || (x.OpCode==OpCodes.Ldstr && (string)x.Operand==marker);}),"原生功能调用缺失："+marker);
+  }
+  List<MethodDef> callers=m.GetTypes().SelectMany(delegate(TypeDef t){return t.Methods;}).Where(delegate(MethodDef f){return f.HasBody && f.Body.Instructions.Any(delegate(Instruction x){return x.Operand==gate;});}).ToList();
+  Need(callers.Count==9,"统一下载条件调用范围变化，已停止");
+  Need(callers.Count(delegate(MethodDef f){return f.Name=="MoveNext" && f.DeclaringType.Name.String.EndsWith("_InstallResource");})==1,"资源安装状态机调用变化");
+  Need(callers.Count(delegate(MethodDef f){return f.DeclaringType.Name.String.StartsWith("_Closure$") && f.Body.Instructions.Any(delegate(Instruction x){return Name(x)=="ModpackInstall";});})==1,"拖入整合包回调变化");
+  CilBody body=new CilBody();body.Instructions.Add(I(OpCodes.Ldc_I4_1));body.Instructions.Add(I(OpCodes.Ret));gate.Body=body;
+  changed.Add(gate);notes.Add("恢复新版统一下载条件（原版游戏、本地导入、在线安装及资源安装入口）");return true;
+ }
+
  public static PclPatchResult Patch(byte[] input) {
   using(ModuleDefMD m=ModuleDefMD.Load(input, (ModuleCreationOptions)null)) {
    Need(m.IsILOnly,"暂不支持混合模式程序");Need(!m.IsStrongNameSigned,"暂不支持强名称签名程序");Need(m.Assembly!=null,"不是有效程序集");
    List<string> notes=new List<string>();List<MethodDef> changed=new List<MethodDef>();
-   FixVersionSelectImport(m,notes,changed);FixHiddenUI(m,notes,changed);FixDownload(m,notes,changed);FixDispatcher(m,notes,changed);FixManual(m,notes,changed);FixOnline(m,notes,changed);FixModifyGate(m,notes,changed);
+   FixVersionSelectImport(m,notes,changed);FixHiddenUI(m,notes,changed);if(!FixUnifiedDownloadGate(m,notes,changed)) {FixDownload(m,notes,changed);FixDispatcher(m,notes,changed);FixManual(m,notes,changed);FixOnline(m,notes,changed);FixModifyGate(m,notes,changed);}
    Need(changed.Count>0,"没有找到待修复入口；此版本可能不需要补丁或结构尚未适配");
    foreach(MethodDef method in changed) {
     method.Body.SimplifyBranches();method.Body.OptimizeBranches();method.Body.KeepOldMaxStack=false;
@@ -409,7 +434,7 @@ public static class PclPatchCore {
     if ([IO.File]::Exists($backup)) {
         if ((Hash-Bytes ([IO.File]::ReadAllBytes($backup))) -ne (Hash-Bytes $source)) { throw '已有原版备份不匹配，拒绝覆盖。' }
     } else { [IO.File]::WriteAllBytes($backup,$source) }
-    $text = 'pcl-offline-4' + "`r`n" + (Hash-Bytes $source) + "`r`n" + (Hash-Bytes $result.Data) + "`r`n"
+    $text = 'pcl-offline-5' + "`r`n" + (Hash-Bytes $source) + "`r`n" + (Hash-Bytes $result.Data) + "`r`n"
     Atomic-Write $record ([Text.Encoding]::UTF8.GetBytes($text))
     Atomic-Write $Target $result.Data
     Write-Host '离线通用补丁已应用，请重新打开 PCL 测试。'
@@ -422,4 +447,5 @@ public static class PclPatchCore {
     Write-Host '结构不匹配时不会修改程序；请先退出 PCL，并保留全部备份文件。'
     exit 1
 }
+
 

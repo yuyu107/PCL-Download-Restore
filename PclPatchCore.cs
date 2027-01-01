@@ -266,11 +266,36 @@ public static class PclPatchCore {
   changed.Add(f);notes.Add("恢复版本选择页“添加或导入”区域的导入整合包按钮");
  }
 
+ static bool FixUnifiedDownloadGate(ModuleDef m,List<string> notes,List<MethodDef> changed) {
+  MethodDef[] gates=Type(m,"ModDownload").Methods.Where(delegate(MethodDef f){return f.Name=="get_CanDownloadMc";}).ToArray();
+  if(gates.Length==0)return false;Need(gates.Length==1,"统一下载条件不唯一");MethodDef gate=gates[0];
+  Need(gate.IsStatic && gate.HasBody && gate.MethodSig.Params.Count==0 && gate.MethodSig.RetType.ElementType==ElementType.Boolean,"统一下载条件签名变化");
+  IList<Instruction> xs=gate.Body.Instructions;
+  Need(xs.Count==8 && xs[0].OpCode==OpCodes.Call && Name(xs[0])=="get_HasDeveloperKey" && (xs[1].OpCode==OpCodes.Brtrue || xs[1].OpCode==OpCodes.Brtrue_S) && xs[1].Operand==xs[6] && xs[2].OpCode==OpCodes.Ldstr && (string)xs[2].Operand=="HintBuy" && xs[3].OpCode==OpCodes.Ldnull && xs[4].OpCode==OpCodes.Call && xs[5].OpCode==OpCodes.Ret && xs[6].IsLdcI4() && xs[6].GetLdcI4Value()==1 && xs[7].OpCode==OpCodes.Ret && gate.Body.ExceptionHandlers.Count==0,"统一下载条件结构变化，已停止");
+  // Validate the retained feature paths before touching the common download-only gate.
+  string[] typeNames={"ModModpack","ModModpack","PageDownloadInstall","PageDownloadModify","PageDownloadResourceDetail","PageDownloadLeft","PageResource"};
+  string[] methodNames={"ModpackInstall","ModpackInstall","LoaderInit","LoadInstanceFinished","InitializeStackResourceVersions","PageGet","RefreshAction"};
+  int[] counts={0,3,0,1,1,1,1};
+  string[] evidence={"SelectFile","InstallPackCurseForge","DlClientListLoader","get_CardMinecraft","ToListItem","FrmDownloadInstall","安装"};
+  for(int k=0;k<typeNames.Length;k++) {
+   MethodDef f=Method(Type(m,typeNames[k]),methodNames[k],counts[k]);
+   Need(f.Body.Instructions.Count(delegate(Instruction x){return x.OpCode==OpCodes.Call && x.Operand==gate;})==1,"统一下载条件调用缺失或重复："+f.FullName);
+   string marker=evidence[k];
+   Need(f.Body.Instructions.Any(delegate(Instruction x){IMemberRef member=x.Operand as IMemberRef;return (member!=null && member.Name==marker) || (x.OpCode==OpCodes.Ldstr && (string)x.Operand==marker);}),"原生功能调用缺失："+marker);
+  }
+  List<MethodDef> callers=m.GetTypes().SelectMany(delegate(TypeDef t){return t.Methods;}).Where(delegate(MethodDef f){return f.HasBody && f.Body.Instructions.Any(delegate(Instruction x){return x.Operand==gate;});}).ToList();
+  Need(callers.Count==9,"统一下载条件调用范围变化，已停止");
+  Need(callers.Count(delegate(MethodDef f){return f.Name=="MoveNext" && f.DeclaringType.Name.String.EndsWith("_InstallResource");})==1,"资源安装状态机调用变化");
+  Need(callers.Count(delegate(MethodDef f){return f.DeclaringType.Name.String.StartsWith("_Closure$") && f.Body.Instructions.Any(delegate(Instruction x){return Name(x)=="ModpackInstall";});})==1,"拖入整合包回调变化");
+  CilBody body=new CilBody();body.Instructions.Add(I(OpCodes.Ldc_I4_1));body.Instructions.Add(I(OpCodes.Ret));gate.Body=body;
+  changed.Add(gate);notes.Add("恢复新版统一下载条件（原版游戏、本地导入、在线安装及资源安装入口）");return true;
+ }
+
  public static PclPatchResult Patch(byte[] input) {
   using(ModuleDefMD m=ModuleDefMD.Load(input, (ModuleCreationOptions)null)) {
    Need(m.IsILOnly,"暂不支持混合模式程序");Need(!m.IsStrongNameSigned,"暂不支持强名称签名程序");Need(m.Assembly!=null,"不是有效程序集");
    List<string> notes=new List<string>();List<MethodDef> changed=new List<MethodDef>();
-   FixVersionSelectImport(m,notes,changed);FixHiddenUI(m,notes,changed);FixDownload(m,notes,changed);FixDispatcher(m,notes,changed);FixManual(m,notes,changed);FixOnline(m,notes,changed);FixModifyGate(m,notes,changed);
+   FixVersionSelectImport(m,notes,changed);FixHiddenUI(m,notes,changed);if(!FixUnifiedDownloadGate(m,notes,changed)) {FixDownload(m,notes,changed);FixDispatcher(m,notes,changed);FixManual(m,notes,changed);FixOnline(m,notes,changed);FixModifyGate(m,notes,changed);}
    Need(changed.Count>0,"没有找到待修复入口；此版本可能不需要补丁或结构尚未适配");
    foreach(MethodDef method in changed) {
     method.Body.SimplifyBranches();method.Body.OptimizeBranches();method.Body.KeepOldMaxStack=false;

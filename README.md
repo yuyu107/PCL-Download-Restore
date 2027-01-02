@@ -32,6 +32,32 @@
 
 恢复时，退出 PCL，将 EXE 拖到 **恢复原版.cmd** 上。
 
+## 补充：2.100.0.0 的注册表方法
+
+**此方法不影响 r14 的现有修补方式，两者都是可选方案。已应用 r14 的用户无需额外修改注册表。**
+
+已核对的 2.100.0.0 使用以下下载条件：开发者密钥有效，或设置项 `HintBuy` 为 `True`。其中 `HintBuy` 是注册表设置，原本用于关闭正版购买提示。
+
+如希望保留原版 EXE，可先完全退出 PCL，在注册表编辑器中打开：
+
+```text
+HKEY_CURRENT_USER\Software\PCL
+```
+
+找到 `HintBuy`，将其字符串值（`REG_SZ`）设为 `True`；若不存在，可新建同名字符串值。也可在当前 Windows 用户的 CMD 中执行：
+
+```bat
+reg add "HKCU\Software\PCL" /v HintBuy /t REG_SZ /d True /f
+```
+
+重新打开 PCL 后读取新值。设置有缓存，不宜在 PCL 运行时修改。修改前记下原值；撤销时恢复原值，若原先不存在则删除新增的 `HintBuy` 值。
+
+若要单独验证此注册表方案，先用对应恢复脚本还原已修补的 EXE，再修改注册表；否则已修补程序的行为不能证明注册表方法生效。本工具的“恢复原版”仅恢复 EXE，不会撤销手动修改的注册表设置。
+
+此结论来自已核对版本的代码逻辑，不代表已在原版 EXE 上完成该注册表方案的独立实机测试；也不应直接套用于旧版、未来版本或其他分支。注册表项不代表实际游戏所有权，不会改变登录令牌或服务器认证。
+
+参考：[下载条件源码](https://github.com/Meloong-Git/PCL/blob/f03458974fde92a7615c0628c0e14e183c099b5d/Plain%20Craft%20Launcher%202/Modules/Minecraft/ModDownload.vb) · [设置定义与读取](https://github.com/Meloong-Git/PCL/blob/f03458974fde92a7615c0628c0e14e183c099b5d/Plain%20Craft%20Launcher%202/Pages/PageSetup/Settings.vb)
+
 ## 更新 PCL
 
 **更新 PCL 本体前，请先恢复原版；更新完成后再重新应用补丁。**
